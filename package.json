@@ -1,0 +1,31 @@
+{
+  "name": "lyriccard-studio",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint"
+  },
+  "dependencies": {
+    "@ffmpeg/ffmpeg": "^0.12.15",
+    "@ffmpeg/util": "^0.12.2",
+    "@uiw/react-color": "^2.10.8",
+    "lucide-react": "^1.92.0",
+    "mp4-muxer": "^5.2.2",
+    "next": "16.5.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/turbopack": "4.3.3",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.2",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5"
+  }
+}
