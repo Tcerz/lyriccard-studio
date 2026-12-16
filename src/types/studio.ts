@@ -14,6 +14,7 @@ export interface LrcLine {
 
 export type ResolutionPreset = '1080p' | '720p';
 export type FrameRateOption = 30 | 60;
+export type GpuPreference = 'high-performance' | 'low-power' | 'auto' | 'software';
 
 export interface StudioState {
   template: TemplateId;
@@ -36,6 +37,7 @@ export interface StudioState {
   trimEnd: number;
   resolution: ResolutionPreset;
   fps: FrameRateOption;
+  gpuPreference: GpuPreference;
 }
 
 export const DEFAULT_LRC = `[00:10.00] <00:10.00>Yeah
@@ -66,4 +68,5 @@ export const INITIAL_STUDIO_STATE: StudioState = {
   trimEnd: 35,
   resolution: '1080p',
   fps: 30,
+  gpuPreference: 'high-performance',
 };

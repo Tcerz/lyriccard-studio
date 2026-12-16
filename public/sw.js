@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lyriccard-studio-v2';
+const CACHE_NAME = 'lyriccard-studio-v3';
 const PRECACHE_URLS = [
   '/',
   '/manifest.json',

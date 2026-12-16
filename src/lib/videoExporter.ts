@@ -8,12 +8,64 @@ export interface ExportProgress {
   tier: 'webcodecs' | 'ffmpeg';
 }
 
+export interface DetectedGpuInfo {
+  highPerf: string | null;
+  lowPower: string | null;
+}
+
 export function hasWebCodecsSupport(): boolean {
   return (
     typeof window !== 'undefined' &&
     typeof VideoEncoder !== 'undefined' &&
     typeof VideoFrame !== 'undefined'
   );
+}
+
+function probeWebGlRenderer(powerPreference: 'high-performance' | 'low-power'): string | null {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2', { powerPreference }) || canvas.getContext('webgl', { powerPreference });
+    if (!gl) return null;
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    if (dbg) {
+      const renderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+      if (typeof renderer === 'string' && renderer.trim()) return renderer.trim();
+    }
+    const fallback = gl.getParameter(gl.RENDERER);
+    return typeof fallback === 'string' ? fallback : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function detectAvailableGpus(): Promise<DetectedGpuInfo> {
+  if (typeof window === 'undefined') return { highPerf: null, lowPower: null };
+  let highPerf = probeWebGlRenderer('high-performance');
+  let lowPower = probeWebGlRenderer('low-power');
+
+  try {
+    const nav = navigator as unknown as {
+      gpu?: {
+        requestAdapter: (opts: { powerPreference: string }) => Promise<{
+          info?: { description?: string; device?: string; vendor?: string };
+        } | null>;
+      };
+    };
+    if (nav.gpu) {
+      const [hpAdapter, lpAdapter] = await Promise.all([
+        nav.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+        nav.gpu.requestAdapter({ powerPreference: 'low-power' }),
+      ]);
+      const hpName = hpAdapter?.info?.description || hpAdapter?.info?.device;
+      const lpName = lpAdapter?.info?.description || lpAdapter?.info?.device;
+      if (hpName) highPerf = hpName;
+      if (lpName) lowPower = lpName;
+    }
+  } catch {
+    // WebGPU not available; WebGL renderer strings remain
+  }
+
+  return { highPerf, lowPower };
 }
 
 function loadImage(url: string): Promise<HTMLImageElement | null> {
@@ -79,7 +131,6 @@ async function decodeAndSliceAudio(
     const totalFrames = Math.max(0, endSample - startSample);
     if (totalFrames === 0) return null;
 
-    // Planar layout for f32-planar AudioData: all ch0 samples then all ch1 samples
     const planarData = new Float32Array(totalFrames * numberOfChannels);
     for (let ch = 0; ch < numberOfChannels; ch++) {
       const chData = decoded.getChannelData(ch).subarray(startSample, endSample);
@@ -142,7 +193,19 @@ async function exportWithWebCodecs(
   onProgress: (p: ExportProgress) => void,
   signal?: AbortSignal
 ): Promise<Blob> {
-  onProgress({ percent: 2, stage: 'Preparing GPU encoder & media...', tier: 'webcodecs' });
+  const gpuLabel =
+    state.gpuPreference === 'high-performance'
+      ? 'High-Perf GPU'
+      : state.gpuPreference === 'low-power'
+      ? 'Integrated GPU'
+      : 'Auto GPU';
+
+  onProgress({ percent: 2, stage: `Preparing ${gpuLabel} encoder...`, tier: 'webcodecs' });
+
+  // Hint browser to wake the preferred GPU adapter before configuring VideoEncoder
+  if (state.gpuPreference === 'high-performance' || state.gpuPreference === 'low-power') {
+    probeWebGlRenderer(state.gpuPreference);
+  }
 
   const [coverImage, bgImage, bgVideo] = await Promise.all([
     loadImage(state.coverUrl),
@@ -204,7 +267,11 @@ async function exportWithWebCodecs(
   });
 
   const codecCandidates = ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a', 'avc1.42001f'];
-  const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+  const hwModes: HardwareAcceleration[] =
+    state.gpuPreference === 'auto'
+      ? ['no-preference', 'prefer-hardware']
+      : ['prefer-hardware', 'no-preference'];
+
   let configured = false;
   for (const hardwareAcceleration of hwModes) {
     if (configured) break;
@@ -237,7 +304,7 @@ async function exportWithWebCodecs(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Could not acquire 2D canvas context');
 
   for (let i = 0; i < totalFrames; i++) {
@@ -262,15 +329,14 @@ async function exportWithWebCodecs(
     videoEncoder.encode(frame, { keyFrame });
     frame.close();
 
-    // Backpressure control for mobile memory safety
-    if (videoEncoder.encodeQueueSize > 8) {
-      await new Promise((r) => setTimeout(r, 8));
+    if (videoEncoder.encodeQueueSize > 6) {
+      await new Promise((r) => setTimeout(r, 4));
     }
 
-    if (i % 4 === 0 || i === totalFrames - 1) {
+    if (i % 5 === 0 || i === totalFrames - 1) {
       onProgress({
         percent: Math.round(5 + (i / totalFrames) * 80),
-        stage: `Rendering frame ${i + 1} / ${totalFrames} (GPU WebCodecs)...`,
+        stage: `Rendering frame ${i + 1} / ${totalFrames} (${gpuLabel})...`,
         tier: 'webcodecs',
       });
     }
@@ -305,6 +371,12 @@ function loadExternalScript(src: string): Promise<void> {
   });
 }
 
+async function fetchBytes(url: string): Promise<Uint8Array> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
 async function exportWithFFmpeg(
   state: StudioState,
   lines: LrcLine[],
@@ -316,31 +388,27 @@ async function exportWithFFmpeg(
   onProgress({ percent: 4, stage: 'Loading ffmpeg.wasm engine...', tier: 'ffmpeg' });
 
   await loadExternalScript('/ffmpeg/ffmpeg.js');
-  await loadExternalScript('/ffmpeg/util.js');
 
   type FFmpegInstance = {
-    load: (cfg: { coreURL: string; wasmURL: string; classWorkerURL?: string }) => Promise<void>;
+    load: (cfg: { coreURL: string; wasmURL: string }) => Promise<void>;
     writeFile: (name: string, data: Uint8Array) => Promise<void>;
     exec: (args: string[]) => Promise<number>;
     readFile: (name: string) => Promise<Uint8Array | string>;
+    terminate?: () => void;
   };
   const win = window as unknown as {
     FFmpegWASM?: { FFmpeg: new () => FFmpegInstance };
-    FFmpegUtil?: {
-      fetchFile: (url: string) => Promise<Uint8Array>;
-    };
   };
 
-  if (!win.FFmpegWASM || !win.FFmpegUtil) {
+  if (!win.FFmpegWASM?.FFmpeg) {
     throw new Error('Could not initialize ffmpeg.wasm runtime');
   }
 
   const ffmpeg = new win.FFmpegWASM.FFmpeg();
-  const { fetchFile } = win.FFmpegUtil;
+  // Omit classWorkerURL so ffmpeg.js spawns same-origin /ffmpeg/814.ffmpeg.js
   await ffmpeg.load({
     coreURL: '/ffmpeg/ffmpeg-core.js',
     wasmURL: '/ffmpeg/ffmpeg-core.wasm',
-    classWorkerURL: '/ffmpeg/814.ffmpeg.js',
   });
 
   const [coverImage, bgImage, bgVideo] = await Promise.all([
@@ -358,11 +426,14 @@ async function exportWithFFmpeg(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Could not acquire 2D canvas context');
 
   for (let i = 0; i < totalFrames; i++) {
-    if (signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
+    if (signal?.aborted) {
+      ffmpeg.terminate?.();
+      throw new DOMException('Export cancelled', 'AbortError');
+    }
     const localTime = i / state.fps;
     const songTime = trimStart + localTime;
     if (bgVideo) await seekVideo(bgVideo, localTime);
@@ -377,21 +448,16 @@ async function exportWithFFmpeg(
     if (i % 5 === 0 || i === totalFrames - 1) {
       onProgress({
         percent: Math.round(10 + (i / totalFrames) * 65),
-        stage: `Rendering frame ${i + 1} / ${totalFrames} (Software)...`,
+        stage: `Rendering frame ${i + 1} / ${totalFrames} (CPU ffmpeg.wasm)...`,
         tier: 'ffmpeg',
       });
     }
   }
 
-  const args = [
-    '-framerate',
-    String(state.fps),
-    '-i',
-    'frame_%05d.jpg',
-  ];
+  const args = ['-framerate', String(state.fps), '-i', 'frame_%05d.jpg'];
 
   if (state.audioUrl) {
-    await ffmpeg.writeFile('audio_in', await fetchFile(state.audioUrl));
+    await ffmpeg.writeFile('audio_in', await fetchBytes(state.audioUrl));
     args.push('-ss', String(trimStart), '-t', String(duration), '-i', 'audio_in');
   }
 
@@ -410,7 +476,9 @@ async function exportWithFFmpeg(
   await ffmpeg.exec(args);
 
   const outData = await ffmpeg.readFile('output.mp4');
-  const bytes = outData instanceof Uint8Array ? new Uint8Array(outData) : new TextEncoder().encode(outData);
+  ffmpeg.terminate?.();
+  const bytes =
+    outData instanceof Uint8Array ? new Uint8Array(outData) : new TextEncoder().encode(outData);
   onProgress({ percent: 100, stage: 'Complete!', tier: 'ffmpeg' });
   return new Blob([bytes.buffer], { type: 'video/mp4' });
 }
@@ -424,7 +492,7 @@ export async function exportLyricVideoMp4(
   const width = state.resolution === '1080p' ? 1080 : 720;
   const height = state.resolution === '1080p' ? 1920 : 1280;
 
-  if (hasWebCodecsSupport()) {
+  if (state.gpuPreference !== 'software' && hasWebCodecsSupport()) {
     try {
       return await exportWithWebCodecs(state, lines, width, height, onProgress, signal);
     } catch (err) {

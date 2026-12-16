@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cpu,
   Download,
   Film,
   Image as ImageIcon,
@@ -23,11 +24,13 @@ import { ColorWheelField } from '@/components/ColorWheelField';
 import { renderFrameToCanvas, RenderSources } from '@/lib/canvasRenderer';
 import { formatTime, parseEnhancedLrc } from '@/lib/lrcParser';
 import {
+  detectAvailableGpus,
+  DetectedGpuInfo,
   exportLyricVideoMp4,
   ExportProgress,
   hasWebCodecsSupport,
 } from '@/lib/videoExporter';
-import { INITIAL_STUDIO_STATE, StudioState } from '@/types/studio';
+import { GpuPreference, INITIAL_STUDIO_STATE, StudioState } from '@/types/studio';
 
 type MobileTab = 'template' | 'background' | 'details' | 'lyrics' | 'export';
 
@@ -50,6 +53,7 @@ export function StudioApp() {
   const [isPlaying, setIsPlaying] = useState(true);
   const [currentTime, setCurrentTime] = useState(12.5);
   const [webCodecsAvailable, setWebCodecsAvailable] = useState(true);
+  const [gpuInfo, setGpuInfo] = useState<DetectedGpuInfo>({ highPerf: null, lowPower: null });
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   // Export state
@@ -73,6 +77,7 @@ export function StudioApp() {
   // Register Service Worker & detect device defaults
   useEffect(() => {
     setWebCodecsAvailable(hasWebCodecsSupport());
+    detectAvailableGpus().then(setGpuInfo).catch(() => {});
 
     const isMobile = window.innerWidth < 768;
     if (isMobile) {
@@ -644,6 +649,52 @@ export function StudioApp() {
             ))}
           </div>
         </div>
+      </div>
+
+      <div className="rounded-xl border border-white/10 bg-[#18191C] p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+            <Cpu className="h-3.5 w-3.5 text-amber-400" />
+            GPU / Render Engine
+          </span>
+          {gpuInfo.highPerf && (
+            <span className="truncate max-w-[200px] text-[10px] font-mono text-zinc-400" title={gpuInfo.highPerf}>
+              {state.gpuPreference === 'low-power' && gpuInfo.lowPower
+                ? gpuInfo.lowPower
+                : gpuInfo.highPerf}
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          {(
+            [
+              { id: 'high-performance', label: 'External / High-Perf GPU' },
+              { id: 'low-power', label: 'Integrated / iGPU' },
+              { id: 'auto', label: 'Auto (Browser)' },
+              { id: 'software', label: 'CPU (ffmpeg.wasm)' },
+            ] as { id: GpuPreference; label: string }[]
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setState((prev) => ({ ...prev, gpuPreference: opt.id }))}
+              className={`min-h-[44px] rounded-lg px-2.5 text-xs font-semibold transition ${
+                state.gpuPreference === opt.id
+                  ? 'bg-amber-500 text-black'
+                  : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <p className="text-[11px] leading-relaxed text-zinc-400">
+          Tip: On Windows laptops, if the browser still routes to iGPU, set your browser to{' '}
+          <span className="text-zinc-200 font-medium">High performance</span> in{' '}
+          <span className="text-zinc-200 font-medium">Windows Settings → Display → Graphics</span>.
+        </p>
       </div>
 
       {!isExporting ? (
