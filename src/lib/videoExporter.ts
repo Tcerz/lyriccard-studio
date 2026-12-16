@@ -161,6 +161,21 @@ async function exportWithWebCodecs(
       ? await decodeAndSliceAudio(state.audioUrl, trimStart, trimEnd)
       : null;
 
+  let canEncodeAudio = false;
+  if (audio && typeof AudioEncoder !== 'undefined') {
+    try {
+      const aSup = await AudioEncoder.isConfigSupported({
+        codec: 'mp4a.40.2',
+        sampleRate: audio.sampleRate,
+        numberOfChannels: audio.numberOfChannels,
+        bitrate: 192_000,
+      });
+      canEncodeAudio = Boolean(aSup.supported);
+    } catch {
+      canEncodeAudio = false;
+    }
+  }
+
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
@@ -169,13 +184,14 @@ async function exportWithWebCodecs(
       width,
       height,
     },
-    audio: audio
-      ? {
-          codec: 'aac',
-          sampleRate: audio.sampleRate,
-          numberOfChannels: audio.numberOfChannels,
-        }
-      : undefined,
+    audio:
+      audio && canEncodeAudio
+        ? {
+            codec: 'aac',
+            sampleRate: audio.sampleRate,
+            numberOfChannels: audio.numberOfChannels,
+          }
+        : undefined,
     fastStart: 'in-memory',
   });
 
@@ -187,22 +203,30 @@ async function exportWithWebCodecs(
     },
   });
 
-  const codecCandidates = ['avc1.4d002a', 'avc1.420028', 'avc1.42001f'];
+  const codecCandidates = ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a', 'avc1.42001f'];
+  const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
   let configured = false;
-  for (const codec of codecCandidates) {
-    const config: VideoEncoderConfig = {
-      codec,
-      width,
-      height,
-      bitrate: width >= 1080 ? 8_000_000 : 4_500_000,
-      framerate: state.fps,
-      hardwareAcceleration: 'prefer-hardware',
-    };
-    const support = await VideoEncoder.isConfigSupported(config);
-    if (support.supported) {
-      videoEncoder.configure(config);
-      configured = true;
-      break;
+  for (const hardwareAcceleration of hwModes) {
+    if (configured) break;
+    for (const codec of codecCandidates) {
+      const config: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate: width >= 1080 ? 8_000_000 : 4_500_000,
+        framerate: state.fps,
+        hardwareAcceleration,
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(config);
+        if (support.supported) {
+          videoEncoder.configure(config);
+          configured = true;
+          break;
+        }
+      } catch {
+        // Try next candidate
+      }
     }
   }
 
@@ -256,7 +280,7 @@ async function exportWithWebCodecs(
   await videoEncoder.flush();
   videoEncoder.close();
 
-  if (audio) {
+  if (audio && canEncodeAudio) {
     await encodeAudioTracks(audio, muxer);
   }
 
@@ -289,13 +313,13 @@ async function exportWithFFmpeg(
   onProgress: (p: ExportProgress) => void,
   signal?: AbortSignal
 ): Promise<Blob> {
-  onProgress({ percent: 4, stage: 'Loading ffmpeg.wasm fallback engine...', tier: 'ffmpeg' });
+  onProgress({ percent: 4, stage: 'Loading ffmpeg.wasm engine...', tier: 'ffmpeg' });
 
-  await loadExternalScript('https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js');
-  await loadExternalScript('https://unpkg.com/@ffmpeg/util@0.12.1/dist/umd/index.js');
+  await loadExternalScript('/ffmpeg/ffmpeg.js');
+  await loadExternalScript('/ffmpeg/util.js');
 
   type FFmpegInstance = {
-    load: (cfg: { coreURL: string; wasmURL: string }) => Promise<void>;
+    load: (cfg: { coreURL: string; wasmURL: string; classWorkerURL?: string }) => Promise<void>;
     writeFile: (name: string, data: Uint8Array) => Promise<void>;
     exec: (args: string[]) => Promise<number>;
     readFile: (name: string) => Promise<Uint8Array | string>;
@@ -304,7 +328,6 @@ async function exportWithFFmpeg(
     FFmpegWASM?: { FFmpeg: new () => FFmpegInstance };
     FFmpegUtil?: {
       fetchFile: (url: string) => Promise<Uint8Array>;
-      toBlobURL: (url: string, mime: string) => Promise<string>;
     };
   };
 
@@ -313,11 +336,11 @@ async function exportWithFFmpeg(
   }
 
   const ffmpeg = new win.FFmpegWASM.FFmpeg();
-  const { fetchFile, toBlobURL } = win.FFmpegUtil;
-  const baseURL = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd';
+  const { fetchFile } = win.FFmpegUtil;
   await ffmpeg.load({
-    coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-    wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
+    coreURL: '/ffmpeg/ffmpeg-core.js',
+    wasmURL: '/ffmpeg/ffmpeg-core.wasm',
+    classWorkerURL: '/ffmpeg/814.ffmpeg.js',
   });
 
   const [coverImage, bgImage, bgVideo] = await Promise.all([
